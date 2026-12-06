@@ -1,0 +1,561 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  CONSTRUCTION_CAMPUS_URL,
+  DEFAULT_HERO_BG_URL,
+  RENDER_COMMERCIAL_CAFE_URL,
+  RENDER_WARM_INTERIOR_URL,
+  SHOWCASE_CAMPUS_URL,
+  SHOWCASE_RESIDENCE_URL,
+  type GreenPerformanceSpec,
+  type PerformanceMetricItem,
+  type PortfolioProject,
+  type ProjectGalleryPhoto,
+} from '../data/sniData';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+
+export type PortfolioCategory = string;
+export type PortfolioStatus = string;
+
+export const PORTFOLIO_CATEGORIES: PortfolioCategory[] = [
+  'Pendidikan',
+  'Publik',
+  'Komersial',
+  'Residensial',
+  'Interior',
+  'Masterplan',
+];
+
+export const PORTFOLIO_CATEGORY_SUGGESTIONS: PortfolioCategory[] = [
+  ...PORTFOLIO_CATEGORIES,
+  'Hunian',
+  'Fasilitas Kesehatan',
+  'Ruang Publik',
+];
+
+export const PORTFOLIO_STATUSES: PortfolioStatus[] = [
+  'Sudah Terbangun',
+  'Terbangun',
+  'Terbangun Sebagian',
+  'Tidak Terbangun / Konsep',
+  'Konsep / Skripsi',
+  'Tidak Terbangun',
+];
+
+export interface PortfolioProjectRecord {
+  docId: string;
+  projectId: number;
+  userId: string;
+  title: string;
+  category: PortfolioCategory;
+  location: string;
+  year: string;
+  status: PortfolioStatus;
+  tools: string;
+  desc: string;
+  rev: string;
+  coverImageUrl: string;
+  isBuiltInOverride: boolean;
+  gallery?: ProjectGalleryPhoto[];
+  greenSpecs?: GreenPerformanceSpec[];
+  performanceBadge?: string;
+  performanceMetrics?: PerformanceMetricItem[];
+  performanceNote?: string;
+  updatedAtMs?: number;
+}
+
+const LOCAL_PROJECTS_KEY = 'jj_portfolio_projects_v1';
+const LOCAL_HIDDEN_IDS_KEY = 'jj_portfolio_hidden_ids_v1';
+
+export const COVER_IMAGE_REGEX = /^($|(https:\/\/|data:image\/(jpeg|jpg|png|webp);base64,).+)$/;
+export const MAX_COVER_IMAGE_CHARS = 340000;
+export const MAX_SLIDE_IMAGE_CHARS = 150000;
+export const MAX_GALLERY_SLIDES = 12;
+export const MAX_GREEN_SPECS = 12;
+export const MAX_PERF_METRICS = 12;
+
+export function makeProjectDocId(projectId: number): string {
+  return `proj_${Math.floor(Math.abs(projectId))}`;
+}
+
+export function makeHiddenDocId(projectId: number): string {
+  return `hidden_${Math.floor(Math.abs(projectId))}`;
+}
+
+export function getDefaultCoverByCategory(category: PortfolioCategory): string {
+  const lower = category.toLowerCase();
+  if (lower.includes('pendidikan')) return SHOWCASE_CAMPUS_URL;
+  if (lower.includes('publik') || lower.includes('kesehatan')) return CONSTRUCTION_CAMPUS_URL;
+  if (lower.includes('komersial')) return RENDER_COMMERCIAL_CAFE_URL;
+  if (lower.includes('residensial') || lower.includes('hunian')) return SHOWCASE_RESIDENCE_URL;
+  if (lower.includes('interior')) return RENDER_WARM_INTERIOR_URL;
+  return DEFAULT_HERO_BG_URL;
+}
+
+export function isValidCoverImageInput(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  return trimmed.length <= MAX_COVER_IMAGE_CHARS && COVER_IMAGE_REGEX.test(trimmed);
+}
+
+/**
+ * Compresses an uploaded image file so that its data URL stays safely under Firestore's
+ * size limit and loads swiftly on mobile devices.
+ */
+async function compressImageWithBudget(
+  file: File,
+  maxChars: number,
+  attempts: Array<{ maxDim: number; quality: number }>
+): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Gagal membaca berkas gambar.'));
+      el.src = objectUrl;
+    });
+
+    for (const attempt of attempts) {
+      let targetW = img.naturalWidth || 960;
+      let targetH = img.naturalHeight || 600;
+      if (targetW > attempt.maxDim || targetH > attempt.maxDim) {
+        const ratio = Math.min(attempt.maxDim / targetW, attempt.maxDim / targetH);
+        targetW = Math.max(1, Math.round(targetW * ratio));
+        targetH = Math.max(1, Math.round(targetH * ratio));
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D tidak tersedia.');
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      let dataUrl = canvas.toDataURL('image/webp', attempt.quality);
+      if (!dataUrl.startsWith('data:image/webp')) {
+        dataUrl = canvas.toDataURL('image/jpeg', attempt.quality);
+      }
+      if (dataUrl.length <= maxChars) {
+        return dataUrl;
+      }
+    }
+
+    throw new Error('Gambar terlalu besar setelah kompresi. Gunakan gambar lebih kecil atau URL HTTPS.');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function compressPortfolioCoverImage(file: File): Promise<string> {
+  return compressImageWithBudget(file, MAX_COVER_IMAGE_CHARS, [
+    { maxDim: 1100, quality: 0.74 },
+    { maxDim: 900, quality: 0.68 },
+    { maxDim: 720, quality: 0.6 },
+    { maxDim: 560, quality: 0.52 },
+  ]);
+}
+
+/**
+ * Mobile-optimized compression for multi-slide gallery images (lightweight payload <= 150 KB).
+ */
+export async function compressPortfolioSlideImage(file: File): Promise<string> {
+  return compressImageWithBudget(file, MAX_SLIDE_IMAGE_CHARS, [
+    { maxDim: 960, quality: 0.68 },
+    { maxDim: 760, quality: 0.6 },
+    { maxDim: 600, quality: 0.54 },
+    { maxDim: 480, quality: 0.48 },
+  ]);
+}
+
+export function loadLocalPortfolioProjects(): PortfolioProjectRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_PROJECTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PortfolioProjectRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalPortfolioProjects(records: PortfolioProjectRecord[]): void {
+  try {
+    localStorage.setItem(LOCAL_PROJECTS_KEY, JSON.stringify(records));
+  } catch {
+    // Ignore storage quota issues gracefully
+  }
+}
+
+export function loadLocalHiddenProjectIds(): number[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HIDDEN_IDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalHiddenProjectIds(ids: number[]): void {
+  try {
+    localStorage.setItem(LOCAL_HIDDEN_IDS_KEY, JSON.stringify(Array.from(new Set(ids))));
+  } catch {
+    // Ignore storage quota issues gracefully
+  }
+}
+
+function sanitizeCategory(val: unknown): PortfolioCategory {
+  if (typeof val === 'string') {
+    const trimmed = val.trim().slice(0, 48);
+    if (trimmed) return trimmed;
+  }
+  return 'Publik';
+}
+
+function sanitizeStatus(val: unknown): PortfolioStatus {
+  if (typeof val === 'string') {
+    const trimmed = val.trim().slice(0, 48);
+    if (trimmed) return trimmed;
+  }
+  return 'Tidak Terbangun / Konsep';
+}
+
+function sanitizeGallerySlides(
+  raw: unknown,
+  budgetBytes = 560000
+): ProjectGalleryPhoto[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ProjectGalleryPhoto[] = [];
+  let usedChars = 0;
+  for (let i = 0; i < Math.min(raw.length, MAX_GALLERY_SLIDES); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawUrl = typeof obj.url === 'string' ? obj.url.trim() : '';
+    let url = rawUrl;
+    if (url.startsWith('data:image/')) {
+      if (url.length > MAX_SLIDE_IMAGE_CHARS || usedChars + url.length > budgetBytes) {
+        // Skip oversized inline base64 to keep Firestore document light & mobile-fast
+        continue;
+      }
+      usedChars += url.length;
+    } else if (url.length > 1000) {
+      url = url.slice(0, 1000);
+    }
+    const phase = obj.phase === 'construction' ? 'construction' : 'render';
+    const stageLabel =
+      typeof obj.stageLabel === 'string' && obj.stageLabel.trim()
+        ? obj.stageLabel.trim().slice(0, 140)
+        : `Slide ${String(i + 1).padStart(2, '0')}`;
+    const stageLabelEn =
+      typeof obj.stageLabelEn === 'string' && obj.stageLabelEn.trim()
+        ? obj.stageLabelEn.trim().slice(0, 140)
+        : stageLabel;
+    const caption =
+      typeof obj.caption === 'string' ? obj.caption.trim().slice(0, 600) : '';
+    const captionEn =
+      typeof obj.captionEn === 'string' && obj.captionEn.trim()
+        ? obj.captionEn.trim().slice(0, 600)
+        : caption;
+    const takenDate =
+      typeof obj.takenDate === 'string' ? obj.takenDate.trim().slice(0, 64) : '';
+    const categoryLabel =
+      typeof obj.categoryLabel === 'string' && obj.categoryLabel.trim()
+        ? obj.categoryLabel.trim().slice(0, 40)
+        : phase === 'construction'
+          ? 'Konstruksi'
+          : 'Render';
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 80)
+        : `slide-${i + 1}`;
+    out.push({
+      id,
+      url,
+      phase,
+      categoryLabel,
+      stageLabel,
+      stageLabelEn,
+      caption,
+      captionEn,
+      takenDate,
+    });
+  }
+  return out;
+}
+
+function sanitizeGreenSpecs(raw: unknown): GreenPerformanceSpec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: GreenPerformanceSpec[] = [];
+  for (let i = 0; i < Math.min(raw.length, MAX_GREEN_SPECS); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const label = typeof obj.label === 'string' ? obj.label.trim().slice(0, 120) : '';
+    const value = typeof obj.value === 'string' ? obj.value.trim().slice(0, 100) : '';
+    const note = typeof obj.note === 'string' ? obj.note.trim().slice(0, 320) : '';
+    if (!label && !value && !note) continue;
+    out.push({
+      id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `gs-${i + 1}`,
+      label: label || 'Parameter Kinerja',
+      value: value || '—',
+      note,
+    });
+  }
+  return out;
+}
+
+function sanitizePerfMetrics(raw: unknown): PerformanceMetricItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: PerformanceMetricItem[] = [];
+  for (let i = 0; i < Math.min(raw.length, MAX_PERF_METRICS); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const label = typeof obj.label === 'string' ? obj.label.trim().slice(0, 160) : '';
+    const value = typeof obj.value === 'string' ? obj.value.trim().slice(0, 180) : '';
+    if (!label && !value) continue;
+    out.push({
+      id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `pm-${i + 1}`,
+      label: label || 'Metrik Kinerja',
+      value: value || '—',
+    });
+  }
+  return out;
+}
+
+export function subscribePublicPortfolioProjects(
+  onRecords: (records: PortfolioProjectRecord[]) => void
+): () => void {
+  const q = query(collection(db, 'portfolioProjects'), orderBy('updatedAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows: PortfolioProjectRecord[] = snap.docs.map((d) => {
+        const data = d.data();
+        const updatedAtMs =
+          data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+            ? data.updatedAt.toMillis()
+            : Date.now();
+        const parsedGallery = sanitizeGallerySlides(data.gallery, 900000);
+        const parsedGreenSpecs = sanitizeGreenSpecs(data.greenSpecs);
+        const parsedMetrics = sanitizePerfMetrics(data.performanceMetrics);
+        return {
+          docId: d.id,
+          projectId: Number(data.projectId) || 0,
+          userId: String(data.userId || ''),
+          title: String(data.title || 'Proyek Tanpa Judul'),
+          category: sanitizeCategory(data.category),
+          location: String(data.location || 'Indonesia'),
+          year: String(data.year || new Date().getFullYear()),
+          status: sanitizeStatus(data.status),
+          tools: String(data.tools || 'Revit · SketchUp'),
+          desc: String(data.desc || ''),
+          rev: String(data.rev || ''),
+          coverImageUrl: String(data.coverImageUrl || ''),
+          isBuiltInOverride: Boolean(data.isBuiltInOverride),
+          ...(parsedGallery !== undefined ? { gallery: parsedGallery } : {}),
+          ...(parsedGreenSpecs !== undefined ? { greenSpecs: parsedGreenSpecs } : {}),
+          ...(typeof data.performanceBadge === 'string'
+            ? { performanceBadge: data.performanceBadge.slice(0, 40) }
+            : {}),
+          ...(parsedMetrics !== undefined ? { performanceMetrics: parsedMetrics } : {}),
+          ...(typeof data.performanceNote === 'string'
+            ? { performanceNote: data.performanceNote.slice(0, 1000) }
+            : {}),
+          updatedAtMs,
+        };
+      });
+      onRecords(rows.filter((r) => r.projectId > 0));
+    },
+    () => {
+      // Ignore transient read errors if offline or uninitialized
+    }
+  );
+}
+
+export function subscribeHiddenPortfolioProjects(
+  onHiddenIds: (ids: number[]) => void
+): () => void {
+  return onSnapshot(
+    collection(db, 'portfolioHiddenProjects'),
+    (snap) => {
+      const ids = snap.docs
+        .map((d) => Number(d.data().projectId))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      onHiddenIds(ids);
+    },
+    () => {
+      // Ignore transient read errors if offline or uninitialized
+    }
+  );
+}
+
+export async function saveCloudPortfolioProject(
+  record: PortfolioProjectRecord
+): Promise<void> {
+  const docId = makeProjectDocId(record.projectId);
+  const path = `portfolioProjects/${docId}`;
+  const cleanCover = record.coverImageUrl.trim();
+
+  if (!isValidCoverImageInput(cleanCover)) {
+    throw new Error('Gambar sampul tidak valid atau terlalu besar (maks. 340 KB).');
+  }
+
+  const normalizedFields: Record<string, unknown> = {
+    title: (record.title.trim() || 'Proyek Arsitektur Baru').slice(0, 160),
+    category: sanitizeCategory(record.category),
+    location: (record.location.trim() || 'Indonesia').slice(0, 120),
+    year: (record.year.trim() || String(new Date().getFullYear())).slice(0, 20),
+    status: sanitizeStatus(record.status),
+    tools: (record.tools.trim() || 'Arsitektur · BIM').slice(0, 240),
+    desc: (record.desc.trim() || 'Deskripsi proyek arsitektur.').slice(0, 2500),
+    rev: record.rev.trim().slice(0, 1200),
+    coverImageUrl: cleanCover.slice(0, MAX_COVER_IMAGE_CHARS),
+  };
+
+  const cloudGallery = sanitizeGallerySlides(record.gallery, 460000);
+  if (cloudGallery !== undefined) {
+    normalizedFields.gallery = cloudGallery;
+  }
+  const cloudGreenSpecs = sanitizeGreenSpecs(record.greenSpecs);
+  if (cloudGreenSpecs !== undefined) {
+    normalizedFields.greenSpecs = cloudGreenSpecs;
+  }
+  if (typeof record.performanceBadge === 'string') {
+    normalizedFields.performanceBadge = record.performanceBadge.trim().slice(0, 40);
+  }
+  const cloudPerfMetrics = sanitizePerfMetrics(record.performanceMetrics);
+  if (cloudPerfMetrics !== undefined) {
+    normalizedFields.performanceMetrics = cloudPerfMetrics;
+  }
+  if (typeof record.performanceNote === 'string') {
+    normalizedFields.performanceNote = record.performanceNote.trim().slice(0, 1000);
+  }
+
+  const ref = doc(db, 'portfolioProjects', docId);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      await updateDoc(ref, {
+        ...normalizedFields,
+        userId: record.userId.slice(0, 128),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        docId,
+        projectId: Math.floor(Math.abs(record.projectId)),
+        userId: record.userId.slice(0, 128),
+        ...normalizedFields,
+        isBuiltInOverride: Boolean(record.isBuiltInOverride),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCloudPortfolioProject(projectId: number): Promise<void> {
+  const docId = makeProjectDocId(projectId);
+  const path = `portfolioProjects/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'portfolioProjects', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function hideCloudBuiltInProject(
+  projectId: number,
+  userId: string
+): Promise<void> {
+  const docId = makeHiddenDocId(projectId);
+  const path = `portfolioHiddenProjects/${docId}`;
+  try {
+    await setDoc(doc(db, 'portfolioHiddenProjects', docId), {
+      docId,
+      projectId: Math.floor(Math.abs(projectId)),
+      userId: userId.slice(0, 128),
+      hiddenAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function restoreCloudBuiltInProject(projectId: number): Promise<void> {
+  const docId = makeHiddenDocId(projectId);
+  const path = `portfolioHiddenProjects/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'portfolioHiddenProjects', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export function buildPortfolioProjectFromRecord(
+  record: PortfolioProjectRecord
+): PortfolioProject {
+  const coverUrl =
+    record.coverImageUrl.trim() ||
+    record.gallery?.[0]?.url ||
+    getDefaultCoverByCategory(record.category);
+  const gallery: ProjectGalleryPhoto[] =
+    record.gallery && record.gallery.length > 0
+      ? record.gallery
+      : [
+          {
+            id: `custom-cover-${record.projectId}`,
+            url: coverUrl,
+            phase: 'render',
+            categoryLabel: 'Render',
+            stageLabel: `${record.title} — Tampak Utama`,
+            stageLabelEn: `${record.title} — Primary View`,
+            caption: record.desc,
+            captionEn: record.desc,
+            takenDate: `${record.status} · ${record.year}`,
+          },
+        ];
+
+  return {
+    id: record.projectId,
+    title: record.title,
+    category: record.category,
+    location: record.location,
+    year: record.year,
+    status: record.status,
+    tools: record.tools,
+    desc: record.desc,
+    rev:
+      record.rev ||
+      'Dokumentasi proyek arsitektur & rekayasa yang dikelola melalui editor portofolio.',
+    image: coverUrl,
+    gallery,
+    ...(record.greenSpecs !== undefined ? { greenSpecs: record.greenSpecs } : {}),
+    ...(record.performanceBadge !== undefined
+      ? { performanceBadge: record.performanceBadge }
+      : {}),
+    ...(record.performanceMetrics !== undefined
+      ? { performanceMetrics: record.performanceMetrics }
+      : {}),
+    ...(record.performanceNote !== undefined
+      ? { performanceNote: record.performanceNote }
+      : {}),
+  };
+}

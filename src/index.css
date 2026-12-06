@@ -1,0 +1,145 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --bp-bg: #0B0F17;
+    --bp-surface: #131A26;
+    --bp-surface-elevated: #182233;
+    --bp-border: #1E293B;
+    --bp-cyan: #06B6D4;
+    --bp-amber: #F59E0B;
+    --bp-text: #F1F5F9;
+    --bp-muted: #94A3B8;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: #0B0F17;
+    color: #F1F5F9;
+    scroll-behavior: smooth;
+    overflow-x: hidden;
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #0B0F17;
+    color: #F1F5F9;
+    font-family: var(--font-sans);
+    line-height: 1.65;
+    letter-spacing: 0.008em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+    letter-spacing: -0.02em;
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  button:focus-visible,
+  a:focus-visible {
+    outline: 2px solid #06B6D4;
+    outline-offset: 2px;
+  }
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Technical Architectural Blueprint Grid Background */
+.bg-blueprint-canvas {
+  background-color: #0B0F17;
+  background-image:
+    linear-gradient(to right, rgba(6, 182, 212, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(6, 182, 212, 0.045) 1px, transparent 1px),
+    linear-gradient(to right, rgba(148, 163, 184, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
+  background-size: 96px 96px, 96px 96px, 24px 24px, 24px 24px;
+  background-position: -1px -1px;
+}
+
+/* Dense blueprint wireframe overlay for hero visual frame */
+.bg-blueprint-dense {
+  background-image:
+    linear-gradient(to right, rgba(6, 182, 212, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(6, 182, 212, 0.08) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* Technical Drafting Frame Surface */
+.drafting-card {
+  background-color: #131A26;
+  border: 1px solid #1E293B;
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.drafting-card-interactive:hover {
+  border-color: rgba(6, 182, 212, 0.55);
+  transform: translateY(-2px);
+}
+
+/* Subtle architectural corner drafting ticks */
+.drafting-corners {
+  position: relative;
+}
+
+.drafting-corners::before,
+.drafting-corners::after {
+  content: "";
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+  border-color: rgba(6, 182, 212, 0.5);
+}
+
+.drafting-corners::before {
+  top: -1px;
+  left: -1px;
+  border-top: 1.5px solid rgba(6, 182, 212, 0.65);
+  border-left: 1.5px solid rgba(6, 182, 212, 0.65);
+}
+
+.drafting-corners::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 1.5px solid rgba(6, 182, 212, 0.65);
+  border-right: 1.5px solid rgba(6, 182, 212, 0.65);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .drafting-card,
+  .drafting-card-interactive:hover {
+    transition: none;
+    transform: none;
+  }
+}
