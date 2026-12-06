@@ -38,10 +38,11 @@ service cloud.firestore {
       return id is string && id.size() >= 10 && id.size() <= 64 && id.matches('^vis_[a-zA-Z0-9_\\-]+$');
     }
 
-    // Admin check: verified email matching bootstrapped site owner OR trusted /admins/{uid} doc
+    // Admin check: verified email matching authorized site admins OR trusted /admins/{uid} doc
     function isAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email == 'jimmyjuan0305@gmail.com' ||
+        request.auth.token.email == 'vibhisanaloka@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }

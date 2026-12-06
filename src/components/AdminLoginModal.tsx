@@ -4,7 +4,12 @@ import { doc, getDoc } from 'firebase/firestore';
 import { Eye, EyeOff, Lock, Mail, ShieldCheck, X } from 'lucide-react';
 import { auth, db, googleProvider } from '../firebase';
 
-export const ADMIN_OWNER_EMAIL = 'jimmyjuan0305@gmail.com';
+export const ADMIN_OWNER_EMAILS = [
+  'jimmyjuan0305@gmail.com',
+  'vibhisanaloka@gmail.com',
+] as const;
+
+export const ADMIN_OWNER_EMAIL = ADMIN_OWNER_EMAILS[0];
 
 export async function verifyAdminAccount(
   uid: string,
@@ -12,7 +17,11 @@ export async function verifyAdminAccount(
   emailVerified: boolean
 ): Promise<boolean> {
   if (!emailVerified) return false;
-  if (email && email.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase()) {
+  const normalized = email?.trim().toLowerCase() ?? '';
+  if (
+    normalized &&
+    ADMIN_OWNER_EMAILS.some((allowed) => allowed.toLowerCase() === normalized)
+  ) {
     return true;
   }
   try {
