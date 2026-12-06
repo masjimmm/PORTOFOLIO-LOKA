@@ -1,7 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { Check, LogOut, Plus, ShieldCheck } from 'lucide-react';
-import { AdminLoginModal, verifyAdminAccount } from './components/AdminLoginModal';
+import {
+  AdminLoginModal,
+  formatFirebaseAuthError,
+  verifyAdminAccount,
+  type AuthErrorDetail,
+} from './components/AdminLoginModal';
 import { BimHomeView } from './components/BimHomeView';
 import { BimPortfolioView } from './components/BimPortfolioView';
 import { BimProjectDetailModal } from './components/BimProjectDetailModal';
@@ -33,6 +43,7 @@ export function App() {
 
   // Hidden Admin Login Modal (ONLY via #/admin hash OR 5 consecutive clicks on "LOKA")
   const [adminLoginOpen, setAdminLoginOpen] = useState(false);
+  const [adminLoginError, setAdminLoginError] = useState<AuthErrorDetail | null>(null);
   const brandClickCountRef = useRef(0);
   const brandClickTimerRef = useRef<number | null>(null);
 
@@ -61,6 +72,17 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3800);
   }, []);
 
+  const clearAdminHash = useCallback(() => {
+    const hash = window.location.hash.trim().toLowerCase();
+    if (hash === '#/admin' || hash === '#admin') {
+      window.history.replaceState(
+        null,
+        '',
+        window.location.pathname + window.location.search
+      );
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -68,7 +90,42 @@ export function App() {
     };
   }, []);
 
-  // Listen to Firebase Auth & verify Admin privileges
+  // Complete Google signInWithRedirect fallback if returning from redirect flow
+  useEffect(() => {
+    let active = true;
+    getRedirectResult(auth)
+      .then(async (result) => {
+        if (!active || !result?.user) return;
+        const allowed = await verifyAdminAccount(result.user);
+        if (!active) return;
+        if (allowed) {
+          setIsAdmin(true);
+          setAdminLoginOpen(false);
+          setAdminLoginError(null);
+          clearAdminHash();
+          showToast(
+            `Mode Admin aktif — selamat datang, ${result.user.displayName || result.user.email || 'Admin'}.`
+          );
+        } else {
+          await signOut(auth);
+          setAdminLoginError({
+            summary: `Akun ${result.user.email || '(tanpa email)'} tidak terdaftar sebagai Administrator.`,
+            code: 'auth/admin-not-authorized',
+          });
+          setAdminLoginOpen(true);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setAdminLoginError(formatFirebaseAuthError(err));
+        setAdminLoginOpen(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [clearAdminHash, showToast]);
+
+  // Listen to Firebase Auth & automatically synchronize Admin session state
   useEffect(() => {
     let active = true;
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -78,20 +135,20 @@ export function App() {
         setIsAdmin(false);
         return;
       }
-      const allowed = await verifyAdminAccount(
-        user.uid,
-        user.email,
-        user.emailVerified
-      );
-      if (active) {
-        setIsAdmin(allowed);
+      const allowed = await verifyAdminAccount(user);
+      if (!active) return;
+      setIsAdmin(allowed);
+      if (allowed) {
+        setAdminLoginOpen(false);
+        setAdminLoginError(null);
+        clearAdminHash();
       }
     });
     return () => {
       active = false;
       unsub();
     };
-  }, []);
+  }, [clearAdminHash]);
 
   // Hidden Admin URL Hash Trigger (#/admin)
   useEffect(() => {
@@ -193,12 +250,8 @@ export function App() {
 
   const handleCloseAdminLogin = () => {
     setAdminLoginOpen(false);
-    if (
-      window.location.hash.toLowerCase() === '#/admin' ||
-      window.location.hash.toLowerCase() === '#admin'
-    ) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    }
+    setAdminLoginError(null);
+    clearAdminHash();
   };
 
   const handleAdminSignOut = async () => {
@@ -475,6 +528,7 @@ export function App() {
 
         <AdminLoginModal
           open={adminLoginOpen}
+          externalError={adminLoginError}
           onClose={handleCloseAdminLogin}
           onAdminAuthenticated={(label) => {
             setIsAdmin(true);

@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { signInWithEmailAndPassword, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
-import { Eye, EyeOff, Lock, Mail, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, Lock, Mail, ShieldCheck, X } from 'lucide-react';
 import { auth, db, googleProvider } from '../firebase';
 
 export const ADMIN_OWNER_EMAILS = [
@@ -11,19 +17,112 @@ export const ADMIN_OWNER_EMAILS = [
 
 export const ADMIN_OWNER_EMAIL = ADMIN_OWNER_EMAILS[0];
 
+export interface AuthErrorDetail {
+  summary: string;
+  code?: string;
+  rawMessage?: string;
+}
+
+export function formatFirebaseAuthError(err: unknown): AuthErrorDetail {
+  const firebaseErr = err as { code?: string; message?: string } | null;
+  const code = typeof firebaseErr?.code === 'string' ? firebaseErr.code : '';
+  const rawMessage =
+    typeof firebaseErr?.message === 'string'
+      ? firebaseErr.message
+      : err instanceof Error
+        ? err.message
+        : String(err || 'Unknown authentication error');
+
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+      return {
+        summary: 'Jendela login Google ditutup sebelum proses selesai.',
+        code,
+        rawMessage,
+      };
+    case 'auth/popup-blocked':
+      return {
+        summary:
+          'Popup diblokir browser. Mengalihkan ke halaman login Google secara otomatis...',
+        code,
+        rawMessage,
+      };
+    case 'auth/unauthorized-domain':
+      return {
+        summary:
+          'Domain ini belum terdaftar di Firebase Authorized Domains. Tambahkan domain (mis. lokachandra.vercel.app) di Firebase Console → Authentication → Settings → Authorized domains.',
+        code,
+        rawMessage,
+      };
+    case 'auth/operation-not-allowed':
+      return {
+        summary:
+          'Metode login ini belum diaktifkan pada proyek Firebase portofolio-loka. Aktifkan Google / Email-Password di Firebase Console → Authentication → Sign-in method.',
+        code,
+        rawMessage,
+      };
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return {
+        summary:
+          'Email atau kata sandi tidak sesuai. Pastikan akun sudah dibuat di Firebase Authentication atau gunakan tombol Masuk dengan Google.',
+        code,
+        rawMessage,
+      };
+    case 'auth/invalid-email':
+      return {
+        summary: 'Format alamat email tidak valid.',
+        code,
+        rawMessage,
+      };
+    case 'auth/network-request-failed':
+      return {
+        summary: 'Koneksi jaringan ke server Firebase gagal. Periksa internet Anda lalu coba lagi.',
+        code,
+        rawMessage,
+      };
+    case 'auth/too-many-requests':
+      return {
+        summary: 'Terlalu banyak percobaan login gagal. Tunggu beberapa menit lalu coba kembali.',
+        code,
+        rawMessage,
+      };
+    default:
+      return {
+        summary: 'Autentikasi Firebase gagal. Periksa detail kode error di bawah untuk diagnosis.',
+        code: code || 'auth/unknown',
+        rawMessage,
+      };
+  }
+}
+
 export async function verifyAdminAccount(
-  uid: string,
-  email: string | null,
-  emailVerified: boolean
+  userOrUid: User | string,
+  emailArg?: string | null,
+  emailVerifiedArg?: boolean
 ): Promise<boolean> {
-  if (!emailVerified) return false;
+  const uid = typeof userOrUid === 'string' ? userOrUid : userOrUid.uid;
+  const email = typeof userOrUid === 'string' ? (emailArg ?? null) : userOrUid.email;
+  const emailVerified =
+    typeof userOrUid === 'string' ? Boolean(emailVerifiedArg) : userOrUid.emailVerified;
+  const providerIds =
+    typeof userOrUid === 'string'
+      ? []
+      : userOrUid.providerData.map((p) => p.providerId);
+
   const normalized = email?.trim().toLowerCase() ?? '';
-  if (
-    normalized &&
-    ADMIN_OWNER_EMAILS.some((allowed) => allowed.toLowerCase() === normalized)
-  ) {
+  const isPasswordProvider = providerIds.includes('password');
+  const isWhitelistedEmail =
+    normalized.length > 0 &&
+    ADMIN_OWNER_EMAILS.some((allowed) => allowed.toLowerCase() === normalized);
+
+  // Google sign-in always sets emailVerified = true; Email/Password users created
+  // directly in Firebase Console start with emailVerified = false.
+  if (isWhitelistedEmail && (emailVerified || isPasswordProvider)) {
     return true;
   }
+
   try {
     const snap = await getDoc(doc(db, 'admins', uid));
     return snap.exists();
@@ -34,108 +133,105 @@ export async function verifyAdminAccount(
 
 interface AdminLoginModalProps {
   open: boolean;
+  externalError?: AuthErrorDetail | null;
   onClose: () => void;
   onAdminAuthenticated: (label: string) => void;
 }
 
-function formatAuthError(code: string): string {
-  switch (code) {
-    case 'auth/popup-closed-by-user':
-      return 'Jendela autentikasi Google ditutup sebelum selesai.';
-    case 'auth/popup-blocked':
-      return 'Popup diblokir browser. Izinkan popup lalu coba lagi.';
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Kredensial tidak valid. Periksa email/kata sandi atau masuk dengan Akun Google Admin.';
-    case 'auth/operation-not-allowed':
-      return 'Metode email/kata sandi belum aktif pada proyek Firebase. Gunakan tombol Masuk dengan Google.';
-    case 'auth/too-many-requests':
-      return 'Terlalu banyak percobaan. Tunggu beberapa saat lalu coba lagi.';
-    default:
-      return 'Autentikasi belum dapat diselesaikan. Silakan coba kembali.';
-  }
-}
-
 export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   open,
+  externalError = null,
   onClose,
   onAdminAuthenticated,
 }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [busyMode, setBusyMode] = useState<'google' | 'email' | null>(null);
+  const [errorDetail, setErrorDetail] = useState<AuthErrorDetail | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setErrorMsg('');
+    setErrorDetail(externalError);
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onClose();
+      if (e.key === 'Escape' && !busyMode) onClose();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [open, busy, onClose]);
+  }, [open, externalError, busyMode, onClose]);
 
   if (!open) return null;
 
-  const finalizeAdminCheck = async (
-    uid: string,
-    userEmail: string | null,
-    emailVerified: boolean,
-    displayName: string | null
-  ) => {
-    const allowed = await verifyAdminAccount(uid, userEmail, emailVerified);
+  const finalizeAdminCheck = async (user: User) => {
+    const allowed = await verifyAdminAccount(user);
     if (!allowed) {
       await signOut(auth);
-      setErrorMsg(
-        'Akses ditolak. Akun ini tidak terdaftar sebagai administrator terverifikasi.'
-      );
+      setErrorDetail({
+        summary: `Akun ${user.email || '(tanpa email)'} tidak terdaftar sebagai Administrator.`,
+        code: 'auth/admin-not-authorized',
+        rawMessage: `Authorized admin accounts: ${ADMIN_OWNER_EMAILS.join(', ')}`,
+      });
       return;
     }
-    onAdminAuthenticated(displayName || userEmail || 'Admin');
+    onAdminAuthenticated(user.displayName || user.email || 'Admin');
     onClose();
   };
 
   const handleGoogleLogin = async () => {
-    if (busy) return;
-    setBusy(true);
-    setErrorMsg('');
+    if (busyMode) return;
+    setBusyMode('google');
+    setErrorDetail(null);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      await finalizeAdminCheck(
-        cred.user.uid,
-        cred.user.email,
-        cred.user.emailVerified,
-        cred.user.displayName
-      );
+      await finalizeAdminCheck(cred.user);
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
-      setErrorMsg(formatAuthError(code));
+      // Automatic fallback to signInWithRedirect when browser blocks popups
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          setErrorDetail({
+            summary:
+              'Popup diblokir oleh browser. Mengalihkan secara otomatis ke halaman autentikasi Google...',
+            code,
+            rawMessage: 'Fallback otomatis ke signInWithRedirect(auth, googleProvider).',
+          });
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr: unknown) {
+          setErrorDetail(formatFirebaseAuthError(redirectErr));
+          return;
+        }
+      }
+      setErrorDetail(formatFirebaseAuthError(err));
     } finally {
-      setBusy(false);
+      setBusyMode(null);
     }
   };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setErrorMsg('');
+    if (busyMode) return;
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) {
+      setErrorDetail({
+        summary: 'Masukkan Email Admin dan Kata Sandi terlebih dahulu.',
+        code: 'auth/missing-credentials',
+      });
+      return;
+    }
+
+    setBusyMode('email');
+    setErrorDetail(null);
     try {
-      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      await finalizeAdminCheck(
-        cred.user.uid,
-        cred.user.email,
-        cred.user.emailVerified,
-        cred.user.displayName
-      );
+      const cred = await signInWithEmailAndPassword(auth, trimmedEmail, password);
+      await finalizeAdminCheck(cred.user);
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      setErrorMsg(formatAuthError(code));
+      setErrorDetail(formatFirebaseAuthError(err));
     } finally {
-      setBusy(false);
+      setBusyMode(null);
     }
   };
 
@@ -145,7 +241,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="admin-login-title"
-      onClick={() => !busy && onClose()}
+      onClick={() => !busyMode && onClose()}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -166,7 +262,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            disabled={busy}
+            disabled={Boolean(busyMode)}
             aria-label="Tutup dialog login admin"
             className="w-9 h-9 rounded-lg border border-[#1E293B] bg-[#0B0F17] text-[#94A3B8] hover:text-[#F1F5F9] hover:border-[#06B6D4]/50 flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
@@ -174,25 +270,36 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           </button>
         </div>
 
-        {errorMsg && (
+        {errorDetail && (
           <div
             role="alert"
-            className="mt-5 p-3.5 rounded-lg bg-[#F59E0B]/10 border border-[#F59E0B]/40 text-xs text-[#FDE68A] leading-relaxed"
+            className="mt-5 p-3.5 rounded-lg bg-[#F59E0B]/10 border border-[#F59E0B]/40 space-y-1.5"
           >
-            {errorMsg}
+            <div className="flex items-start gap-2 text-xs text-[#FDE68A] leading-relaxed">
+              <AlertCircle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+              <span>{errorDetail.summary}</span>
+            </div>
+            {(errorDetail.code || errorDetail.rawMessage) && (
+              <p className="font-mono-tech text-[11px] text-[#F59E0B]/90 break-words pl-6">
+                {errorDetail.code ? `[${errorDetail.code}] ` : ''}
+                {errorDetail.rawMessage || ''}
+              </p>
+            )}
           </div>
         )}
 
         <div className="mt-5 space-y-4">
           <button
             type="button"
-            onClick={handleGoogleLogin}
-            disabled={busy}
+            onClick={() => void handleGoogleLogin()}
+            disabled={Boolean(busyMode)}
             className="w-full py-2.5 px-4 rounded-lg bg-[#06B6D4] hover:bg-[#0891B2] text-[#0B0F17] text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60"
           >
             <ShieldCheck className="w-4 h-4 shrink-0" />
             <span>
-              {busy ? 'Memverifikasi akun...' : 'Masuk dengan Akun Google Admin'}
+              {busyMode === 'google'
+                ? 'Menghubungkan ke Google...'
+                : 'Masuk dengan Akun Google Admin'}
             </span>
           </button>
 
@@ -202,7 +309,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
             <span className="h-px flex-1 bg-[#1E293B]" />
           </div>
 
-          <form onSubmit={handleEmailLogin} className="space-y-3.5">
+          <form onSubmit={(e) => void handleEmailLogin(e)} className="space-y-3.5">
             <label className="block space-y-1.5 text-xs">
               <span className="text-[#CBD5E1] font-medium">Email Admin</span>
               <div className="relative">
@@ -210,6 +317,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="admin@domain.com"
@@ -226,6 +334,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
@@ -248,10 +357,10 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 
             <button
               type="submit"
-              disabled={busy}
+              disabled={Boolean(busyMode)}
               className="w-full py-2.5 px-4 rounded-lg border border-[#1E293B] bg-[#0B0F17] hover:border-[#06B6D4]/60 text-[#F1F5F9] text-sm font-medium transition-colors cursor-pointer disabled:opacity-60"
             >
-              {busy ? 'Memproses...' : 'Masuk dengan Email'}
+              {busyMode === 'email' ? 'Memverifikasi email...' : 'Masuk dengan Email'}
             </button>
           </form>
         </div>
